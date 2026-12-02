@@ -320,8 +320,7 @@ class StartAcceleratorTest {
       return new MultiAnchorDescriptor.StartPlan.Literal(prefix, prefixFoldCase);
     }
     if (fixedOffsetLiteral != null) {
-      return new MultiAnchorDescriptor.StartPlan.FixedOffset(
-          fixedOffsetLiteral, charClassPrefix, null);
+      return new MultiAnchorDescriptor.StartPlan.FixedOffset(fixedOffsetLiteral, charClassPrefix);
     }
     if (charClassPrefix != null) {
       return new MultiAnchorDescriptor.StartPlan.CharClass(charClassPrefix);

@@ -798,14 +798,10 @@ public final class Matcher implements MatchResult {
 
   /**
    * Finds the next match and its start in one forward pass with the start-register search, for an
-   * unanchored find without a region. Returns {@link #REGISTER_MATCH} or {@link #REGISTER_NO_MATCH}
-   * when the search answered. Otherwise returns the position from which the caller runs the
-   * ordinary DFA search: {@code effectiveStart} when the pattern is not eligible, the search backed
-   * off or it fell back, or a later position when it handed the search over.
-   *
-   * <p>The search only recovers group zero. As after the forward and reverse DFA, capture groups
-   * stay deferred until a caller reads them, and are then resolved by an exact engine anchored at
-   * the match start and bounded by the match end.
+   * unanchored, capture-free find without a region. Returns {@link #REGISTER_MATCH} or {@link
+   * #REGISTER_NO_MATCH} when the search answered. Otherwise returns the position from which the
+   * caller runs the ordinary DFA search: {@code effectiveStart} when the pattern is not eligible,
+   * the search backed off or it fell back, or a later position when it handed the search over.
    */
   private int findWithStartRegister(InputScanner scanner, int effectiveStart, Prog prog) {
     releaseEnginesOwnedByOtherThread();
@@ -1561,7 +1557,7 @@ public final class Matcher implements MatchResult {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyFailedMatchResult();
       }
-      if (dfaResult != null && parentPattern.dfaGroupZeroReliable()) {
+      if (dfaResult != null && prog.numLoopRegs() == 0) {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyDeferredMatchResult(0, dfaResult.pos(), prog.numCaptures(), true, false);
       }
@@ -1753,8 +1749,9 @@ public final class Matcher implements MatchResult {
    *
    * <p>Each match result is produced as if by {@link #toMatchResult()}.
    *
-   * <p>This method does not reset this matcher. Matching starts on a call to {@link
-   * Stream#findFirst()} or similar terminal operation, and continues from the current position.
+   * <p>Matching starts when the stream first advances and continues from this matcher's current
+   * position. The stream detects changes to this matcher during traversal on a best-effort basis
+   * and throws {@link ConcurrentModificationException} when it detects a change.
    *
    * @return a sequential stream of match results
    */
@@ -1762,14 +1759,24 @@ public final class Matcher implements MatchResult {
     Spliterator<MatchResult> spliterator =
         new Spliterators.AbstractSpliterator<>(
             Long.MAX_VALUE, Spliterator.ORDERED | Spliterator.NONNULL) {
+          private boolean started;
+          private int expectedModCount;
+
           @Override
           public boolean tryAdvance(Consumer<? super MatchResult> action) {
-            if (!find()) {
+            if (started) {
+              checkConcurrentModification(expectedModCount);
+            }
+            boolean found = find();
+            int modCountAfterFind = modCount;
+            expectedModCount = modCountAfterFind;
+            started = true;
+            if (!found) {
               return false;
             }
-            int expectedModCount = modCount;
             action.accept(toMatchResult());
-            checkConcurrentModification(expectedModCount);
+            // The callback can advance this spliterator and change its expected count.
+            checkConcurrentModification(modCountAfterFind);
             return true;
           }
         };
@@ -2038,29 +2045,26 @@ public final class Matcher implements MatchResult {
       diagnosticBoundary(MatchStrategy.DFA);
       return applyDeferredMatchResult(start, scanner.length(), prog.numCaptures(), true, false);
     }
-    Dfa.SearchResult result = searchForwardEndAnchoredCandidate(scanner, start);
-    if (result != null) {
-      if (!result.matched()) {
-        return false;
+    // With two legal ends, only the exact engine can select the end required by match priority.
+    if (parentPattern.shouldUseDfaEndVerification(scanner.length() - start)
+        && canUseForwardDfa()
+        && parentPattern.dfaGroupZeroReliable()
+        && parentPattern.hasUniqueEndAnchoredEndpoint(scanner)) {
+      diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
+      Dfa.SearchResult result = searchForwardDfa(dfa(false), scanner, start, true, false);
+      if (result != null) {
+        if (!result.matched()) {
+          return false;
+        }
+        diagnosticBoundary(MatchStrategy.DFA);
+        return applyDeferredMatchResult(start, result.pos(), prog.numCaptures(), true, false);
       }
-      diagnosticBoundary(MatchStrategy.DFA);
-      return applyDeferredMatchResult(start, result.pos(), prog.numCaptures(), true, false);
     }
     int[] exact =
         searchWithBitStateOrNfa(
             prog, scanner, start, start, scanner.length(), true, false, false, 1);
     return exact != null
         && applyDeferredMatchResult(start, exact[1], prog.numCaptures(), true, false);
-  }
-
-  private Dfa.SearchResult searchForwardEndAnchoredCandidate(InputScanner scanner, int start) {
-    if (!parentPattern.shouldUseDfaEndVerification(scanner.length() - start)
-        || !canUseForwardDfa()
-        || !parentPattern.dfaGroupZeroReliable()) {
-      return null;
-    }
-    diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
-    return searchForwardDfa(dfa(false), scanner, start, true, false);
   }
 
   /**
@@ -2216,7 +2220,8 @@ public final class Matcher implements MatchResult {
       }
     }
 
-    // Use the first-match DFA to check if a match exists in the remaining text.
+    // Fast path: use cached DFA to check if a match exists in the remaining text.
+    // Use longest=false for a quick existence check — this returns the earliest match end.
     Dfa.SearchResult fwdResult;
     if (!options.dfa() || !parentPattern.forwardDfaSupported()) {
       fwdResult = null;
@@ -2240,23 +2245,52 @@ public final class Matcher implements MatchResult {
       }
     }
 
-    // The DFA sandwich starts with a reliable nonempty match end. Start anchoring or an exact
-    // prefix candidate can supply the start directly. Otherwise a reverse search looks for the
-    // leftmost start at the reported end. Ambiguous starts fall through to BitState/NFA.
+    // DFA sandwich (like RE2): the forward DFA found the earliest match end above. Now use the
+    // reverse DFA to find the corresponding match start. For programs whose group-0 bounds are
+    // reliable, that pair is authoritative: another anchored forward pass would only rediscover
+    // the same earliest end. With lazy capture extraction, the sandwich returns group(0) without
+    // running BitState/NFA, making it worthwhile even on the first find() call.
+    //
+    // The reverse DFA is lazily constructed on first use and cached for subsequent calls.
+    //
+    // Skip when the forward DFA detected an empty match (earlyEnd == effectiveStart): the
+    // sandwich uses longest-match for the final forward pass, which would incorrectly expand an
+    // empty match into a longer one for nullable patterns like (|a)*.
+    //
+    // Skip the reverse DFA phase when the pattern is anchored at the start — the match start is
+    // already known to be effectiveStart, so the reverse scan is unnecessary.
+    //
+    // When the DFA's match start is unreliable (patterns with lazy quantifiers, bounded repeats,
+    // anchors inside quantifiers, or alternation), the reverse DFA result is only authoritative if
+    // it proves the match starts at effectiveStart. Lazy quantifiers can make a non-leftmost match
+    // end earlier, causing the DFA to find the wrong start. Alternation can have the same effect:
+    // when alternatives match at different start positions with different endpoints, the forward
+    // DFA's earliest-end result may come from a non-leftmost match, and the reverse DFA from that
+    // wrong endpoint cannot find the leftmost start. In those cases, fall through to the
+    // BitState/NFA fallback which correctly handles all semantics.
+    //
+    // When the accepted start is authoritative, the sandwich still treats group(0) as deferred for
+    // programs whose end may be wrong; resolveCaptures() corrects the end position using the
+    // submatch engine.
     // Bounded String views use the same DFA result path as independent text. Deferred captures
     // are resolved against that view before restoring the original input and capture offsets.
     if (options.dfa()
         && (!regionActive || independentRegion)
+        && parentPattern.dfaGroupZeroReliable()
         && fwdResult != null
-        && fwdResult.pos() > effectiveStart
-        && parentPattern.dfaGroupZeroReliable()) {
+        && fwdResult.pos() > effectiveStart) {
       int earlyEnd = fwdResult.pos();
 
       if (prog.anchorStart()) {
         // Anchored: match start is effectiveStart. Since it is start-anchored, the match end
         // is guaranteed to be earlyEnd. Avoid redundant third DFA search.
         diagnosticBoundary(MatchStrategy.DFA);
-        return applyDeferredMatchResult(effectiveStart, earlyEnd, prog.numCaptures(), true, false);
+        return applyDeferredMatchResult(
+            effectiveStart,
+            earlyEnd,
+            prog.numCaptures(),
+            parentPattern.dfaGroupZeroReliable(),
+            false);
       } else {
         if (literalPrefixCandidateStart) {
           // A literal prefix occurrence is a candidate match start, even when the prefix is
@@ -2270,7 +2304,11 @@ public final class Matcher implements MatchResult {
             int matchEnd = fwdFirst.pos();
             diagnosticBoundary(MatchStrategy.DFA);
             return applyDeferredMatchResult(
-                effectiveStart, matchEnd, prog.numCaptures(), true, false);
+                effectiveStart,
+                matchEnd,
+                prog.numCaptures(),
+                parentPattern.dfaGroupZeroReliable(),
+                false);
           }
         }
         if (canUseReverseDfa()) {
@@ -2282,7 +2320,29 @@ public final class Matcher implements MatchResult {
                 searchReverseDfa(revDfa, scanner, earlyEnd, effectiveStart, true, true);
             if (revResult != null && revResult.matched()) {
               int matchStart = revResult.pos();
-              if (revResult.ambiguous()) {
+              boolean reliableStart = !revResult.ambiguous();
+
+              // For dollarAnchorEnd patterns, the forward DFA's earlyEnd is always textLen
+              // (it can't return early). But the correct leftmost match may end before the
+              // trailing line terminator. The reverse DFA from textLen only finds starts for
+              // matches ending AT textLen, potentially missing an earlier-starting match that
+              // ends before the trailing line terminator. Check all dollar positions.
+              if (prog.dollarAnchorEnd() && earlyEnd == scanner.length()) {
+                int trailingStart =
+                    scanner.trailingLineTerminatorStart(prog.dollarAnchorUnixLines(), earlyEnd);
+                if (trailingStart >= effectiveStart) {
+                  Dfa.SearchResult altRevResult =
+                      searchReverseDfa(revDfa, scanner, trailingStart, effectiveStart, true, true);
+                  if (altRevResult != null
+                      && altRevResult.matched()
+                      && altRevResult.pos() < matchStart) {
+                    matchStart = altRevResult.pos();
+                    reliableStart = !altRevResult.ambiguous();
+                  }
+                }
+              }
+
+              if (!reliableStart) {
                 diagnosticDecision(
                     MatchStrategy.DFA,
                     StrategyDisposition.BYPASSED,
@@ -2299,14 +2359,22 @@ public final class Matcher implements MatchResult {
                   } else {
                     diagnosticBoundary(MatchStrategy.DFA);
                     return applyDeferredMatchResult(
-                        matchStart, exactEnd.pos(), prog.numCaptures(), true, false);
+                        matchStart,
+                        exactEnd.pos(),
+                        prog.numCaptures(),
+                        parentPattern.dfaGroupZeroReliable(),
+                        false);
                   }
                 }
               }
               if (matchStart >= 0) {
                 diagnosticBoundary(MatchStrategy.DFA);
                 return applyDeferredMatchResult(
-                    matchStart, earlyEnd, prog.numCaptures(), true, false);
+                    matchStart,
+                    earlyEnd,
+                    prog.numCaptures(),
+                    parentPattern.dfaGroupZeroReliable(),
+                    false);
               }
             }
             // If reverse DFA bails out, fall through to full search.
@@ -3625,13 +3693,13 @@ public final class Matcher implements MatchResult {
   private String replaceDfaOptimized(String replacement, int limit) {
     boolean regionActive = (regionStart != 0 || regionEnd != text.length());
     if (!canUseForwardDfa()
+        || !parentPattern.dfaGroupZeroReliable()
         // End-anchored patterns that are not start-anchored match at most once and benefit from
         // find()'s reverse-first DFA rejection.
         || (parentPattern.prog().anchorEnd() && !parentPattern.prog().anchorStart())
         || parentPattern.matchDescriptor().hasFindFastPath()
         || parentPattern.astAnalysis().hasNullableAlt()
-        || regionActive
-        || !parentPattern.dfaGroupZeroReliable()) {
+        || regionActive) {
       return null;
     }
 
@@ -5187,9 +5255,21 @@ public final class Matcher implements MatchResult {
       }
       return buffer.size / 2;
     }
-    int firstEndAnchoredStart = probeFirstSplitDelimiter(false);
-    if (firstEndAnchoredStart == -1) {
-      return 0;
+    // The first search reuses this end-anchored probe instead of repeating it.
+    int firstEndAnchoredStart = END_ANCHORED_START_UNKNOWN;
+    if (!parentPattern.prog().anchorStart()) {
+      // As in replaceImpl, try the end-anchored search before the whole-input reject prefilter.
+      int endAnchoredStart = parentPattern.endAnchoredSearchStart(activeScanner(), 0, true, null);
+      if (endAnchoredStart == -1) {
+        return 0;
+      }
+      firstEndAnchoredStart = endAnchoredStart;
+      RejectPrefilter rejectPrefilter = parentPattern.findPlan().stringReject();
+      if (endAnchoredStart < 0 && rejectPrefilter != null && text != null) {
+        if (rejectPrefilter.canReject(text, null, 0, enginePathOptions())) {
+          return 0;
+        }
+      }
     }
     int last = 0;
     int searchFrom = 0;
@@ -5217,130 +5297,18 @@ public final class Matcher implements MatchResult {
 
       buffer.add(start, end);
       last = end;
-      searchFrom = nextSplitSearchPosition(start, end);
+      if (start == end) {
+        searchFrom = end + 1;
+      } else if (parentPattern.hasInternalGraphemeClusterBoundary()
+          && end < textLen
+          && endedAfterCrLf(end)) {
+        searchFrom = end + 1;
+      } else {
+        searchFrom = end;
+      }
     }
     startBackoff = AdaptiveBackoff.NEUTRAL;
     return buffer.size / 2;
-  }
-
-  private int probeFirstSplitDelimiter(boolean incremental) {
-    if (parentPattern.prog().anchorStart()) {
-      return END_ANCHORED_START_UNKNOWN;
-    }
-    // As in replaceImpl, try the end-anchored search before the reject prefilter.
-    int start = parentPattern.endAnchoredSearchStart(activeScanner(), 0, true, null);
-    RejectPrefilter filter = parentPattern.findPlan().stringReject();
-    if (start < -1 && filter != null && text != null) {
-      boolean rejected =
-          incremental
-              ? filter.canRejectBeforeSplitStream(text, enginePathOptions())
-              : filter.canReject(text, null, 0, enginePathOptions());
-      if (rejected) {
-        return -1;
-      }
-    }
-    return start;
-  }
-
-  private int nextSplitSearchPosition(int start, int end) {
-    if (start == end
-        || (parentPattern.hasInternalGraphemeClusterBoundary()
-            && end < text.length()
-            && endedAfterCrLf(end))) {
-      return end + 1;
-    }
-    return end;
-  }
-
-  static final int SPLIT_STREAM_CHARACTERISTICS = Spliterator.ORDERED | Spliterator.NONNULL;
-
-  Spliterator<String> splitSpliterator() {
-    return new SplitSpliterator();
-  }
-
-  private final class SplitSpliterator implements Spliterator<String> {
-    private final boolean usesPreviousMatch = parentPattern.prog().hasPreviousMatchEnd();
-    private int searchPosition;
-    private int previousDelimiterEnd;
-    private int emptyTokens;
-    private int nextTokenStart;
-    private int nextTokenEnd = -1;
-    private boolean exhausted;
-
-    @Override
-    public boolean tryAdvance(Consumer<? super String> action) {
-      requireNonNull(action);
-      if (nextTokenEnd < 0 && (exhausted || !prepareNextToken())) {
-        return false;
-      }
-      if (emptyTokens > 0) {
-        emptyTokens--;
-        action.accept("");
-      } else {
-        String token = text.substring(nextTokenStart, nextTokenEnd);
-        nextTokenEnd = -1;
-        action.accept(token);
-      }
-      return true;
-    }
-
-    private boolean prepareNextToken() {
-      while (true) {
-        long delimiter = nextDelimiter();
-        if (delimiter == -1L) {
-          exhausted = true;
-          // With no delimiter, the input is one token, even if it is empty.
-          if (previousDelimiterEnd == 0 || previousDelimiterEnd < text.length()) {
-            nextTokenStart = previousDelimiterEnd;
-            nextTokenEnd = text.length();
-            return true;
-          }
-          return false;
-        }
-        int start = unpackStart(delimiter);
-        int end = unpackEnd(delimiter);
-        if (!usesPreviousMatch) {
-          searchPosition = nextSplitSearchPosition(start, end);
-        }
-        if (end == 0) {
-          // A zero-width delimiter at the start advances the search without emitting a token.
-          continue;
-        }
-        int tokenStart = previousDelimiterEnd;
-        previousDelimiterEnd = end;
-        if (start > tokenStart) {
-          nextTokenStart = tokenStart;
-          nextTokenEnd = start;
-          return true;
-        }
-        // Emit this run only if a later nonempty token proves it is not trailing.
-        emptyTokens++;
-      }
-    }
-
-    private long nextDelimiter() {
-      if (usesPreviousMatch) {
-        return find() ? packPositions(groups[0], groups[1]) : -1L;
-      }
-      int probe = searchPosition == 0 ? probeFirstSplitDelimiter(true) : END_ANCHORED_START_UNKNOWN;
-      return probe == -1 ? -1L : findNextMatchPacked(searchPosition, probe);
-    }
-
-    @Override
-    public Spliterator<String> trySplit() {
-      // Splitting this cursor would require reading tokens ahead of demand.
-      return null;
-    }
-
-    @Override
-    public long estimateSize() {
-      return Long.MAX_VALUE;
-    }
-
-    @Override
-    public int characteristics() {
-      return SPLIT_STREAM_CHARACTERISTICS;
-    }
   }
 
   /** Marks that {@link #findNextMatchPacked} has not yet probed from the input end. */
@@ -5521,9 +5489,9 @@ public final class Matcher implements MatchResult {
     }
 
     if (options.dfa()
+        && parentPattern.dfaGroupZeroReliable()
         && fwdResult != null
-        && fwdResult.pos() > effectiveStart
-        && parentPattern.dfaGroupZeroReliable()) {
+        && fwdResult.pos() > effectiveStart) {
       int earlyEnd = fwdResult.pos();
 
       if (prog.anchorStart()) {
@@ -5575,15 +5543,6 @@ public final class Matcher implements MatchResult {
       return -1L;
     }
     if (endAnchoredStart >= 0) {
-      if (parentPattern.endAnchoredStartHasExactEnd(scanner)) {
-        return packPositions(endAnchoredStart, scanner.length());
-      }
-      Dfa.SearchResult dfaResult = searchForwardEndAnchoredCandidate(scanner, endAnchoredStart);
-      if (dfaResult != null) {
-        return dfaResult.matched()
-            ? packPositions(endAnchoredStart, dfaResult.pos())
-            : END_ANCHORED_UNRESOLVED;
-      }
       int[] exact =
           searchWithBitStateOrNfa(
               parentPattern.prog(),

@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Spliterator;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.regex.PatternSyntaxException;
@@ -236,9 +237,8 @@ public final class Pattern implements Serializable {
 
   /**
    * Returns this thread's start-register search, or null when the pattern is not eligible. The
-   * search stands in for the reverse DFA of the DFA sandwich, so it is only built where that
-   * sandwich would give authoritative group-zero bounds. Like the sandwich, it only finds group
-   * zero: capture groups are resolved later by an exact engine anchored to those bounds.
+   * search stands in for the reverse DFA of a capture-free DFA sandwich, so it is only built where
+   * that sandwich would give authoritative group-zero bounds.
    */
   StartRegisterSearch startRegisterSearch(ThreadCache cache) {
     if (!cache.startRegisterLookedUp) {
@@ -246,6 +246,7 @@ public final class Pattern implements Serializable {
       if (enginePathOptions.startRegister()
           && enginePathOptions.dfa()
           && enginePathOptions.reverseDfa()
+          && prog.numCaptures() <= 1
           && dfaGroupZeroReliable()
           && forwardDfaSupported()
           && canUseReverseDfa()
@@ -1187,7 +1188,7 @@ public final class Pattern implements Serializable {
   }
 
   /** Returns whether the end anchor has only one eligible endpoint on this input. */
-  private boolean hasUniqueEndAnchoredEndpoint(InputScanner scanner) {
+  boolean hasUniqueEndAnchoredEndpoint(InputScanner scanner) {
     return !prog.dollarAnchorEnd()
         || scanner.trailingLineTerminatorStart(prog.dollarAnchorUnixLines(), scanner.length()) < 0;
   }
@@ -1400,9 +1401,8 @@ public final class Pattern implements Serializable {
 
   /**
    * Creates a stream of strings split from the given input sequence around matches of this pattern.
-   * The stream produces the same strings as {@link #split(CharSequence)} and searches for
-   * delimiters as needed. It uses {@link String} inputs directly and copies other character
-   * sequences when it first accesses the input.
+   * The stream contains the same strings that {@link #split(CharSequence)} would return, produced
+   * lazily.
    *
    * @param input the character sequence to be split
    * @return a sequential stream of strings computed by splitting the input around matches of this
@@ -1410,8 +1410,8 @@ public final class Pattern implements Serializable {
    */
   public Stream<String> splitAsStream(CharSequence input) {
     return StreamSupport.stream(
-        () -> matcher(charSequenceToString(input)).splitSpliterator(),
-        Matcher.SPLIT_STREAM_CHARACTERISTICS,
+        () -> Arrays.spliterator(split(input, 0)),
+        Spliterator.ORDERED | Spliterator.NONNULL,
         false);
   }
 
@@ -2079,7 +2079,22 @@ public final class Pattern implements Serializable {
     return onePassAnalysis().canSubmatch();
   }
 
-  /** Returns whether the DFA can model the program's repetition semantics for group zero. */
+  /**
+   * Returns {@code true} when the DFA's leftmost-longest group(0) boundaries are guaranteed to
+   * match RE2's leftmost-first semantics. The DFA uses POSIX leftmost-longest matching which can
+   * disagree with Perl/RE2 leftmost-first semantics in three cases:
+   *
+   * <ol>
+   *   <li>Lazy quantifiers: prefer shortest match, but the DFA gives longest.
+   *   <li>Alternation: the DFA picks the longest branch, but RE2 picks the first matching branch.
+   *   <li>Bounded repetitions ({@code a{3,4}}): nested inside quantifiers, the DFA may find a
+   *       globally longer match by choosing fewer characters per iteration, while RE2 greedily
+   *       maximizes each iteration.
+   * </ol>
+   *
+   * <p>When this returns {@code false}, the DFA sandwich is skipped and the submatch engine
+   * (BitState/NFA) determines the correct match boundaries.
+   */
   boolean dfaGroupZeroReliable() {
     return prog.numLoopRegs() == 0;
   }
